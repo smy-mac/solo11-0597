@@ -76,7 +76,7 @@ class Range:
         require(self.pos == self.end, 'trailing record bytes')
 
 
-def write_segment(path, docs, rows):
+def write_segment(path, docs, rows, sync=os.fsync):
     """Rows stream in (term, id) order. Buffer only the encoded dictionary."""
     dictionary, offsets = bytearray(), bytearray()
     with path.open('xb+') as out:
@@ -121,7 +121,7 @@ def write_segment(path, docs, rows):
         out.seek(0)
         out.write(HEADER.pack(*fields, checksum.digest()))
         out.flush()
-        os.fsync(out.fileno())
+        sync(out.fileno())
 
 
 class Segment:

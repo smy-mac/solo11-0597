@@ -251,64 +251,150 @@ class Index:
         self.rejections += 1
         raise IndexErrorResponse('capacity', 'document, revision, segment or disk capacity reached')
 
-    def build(self, level, upper, docs, rows, allowance):
+    def sync(self, fd):
+        os.fsync(fd)
+        self.syncs += 1
+
+    def build(self, level, upper, docs, rows, allowance, segment_sync=False):
         path = self.directory / f'seg-{uuid.uuid4().hex}.pri'
         temp = path.with_name('.tmp-' + path.name)
         write_segment(temp, docs, rows)
         require(temp.stat().st_size <= allowance, 'candidate exceeded reservation')
         os.replace(temp, path)
-        os.fsync(self.dirfd)
+        if segment_sync:
+            self.sync(self.dirfd)
         return Segment(path, level, upper)
+
+    @dataclass
+    class Pending:
+        changes: dict
+        docs: dict
+        rows: list
+        estimate: int
+        first: int
+        last: int
+        segment: object
+        done: threading.Event
+        error: object = None
+
+    def stage(self, validated):
+        upper = self.view.upper
+        if (len(self.view.docs.keys() | {doc for doc, _ in validated}) > MAX_DOCS
+                or upper + len(validated) > MAX_REV):
+            self.capacity()
+        changes = {doc: (upper + index, words)
+                   for index, (doc, words) in enumerate(validated, 1)}
+        docs, rows = {}, []
+        estimate = 128
+        for doc, (rev, words) in changes.items():
+            docs[doc] = rev, words is None
+            id_bytes = len(doc.encode())
+            estimate += id_bytes + 16
+            positions = {}
+            for pos, word in enumerate(words or ()):
+                positions.setdefault(word, []).append(pos)
+            for word, hits in positions.items():
+                rows.append((word, doc, rev, hits))
+                estimate += len(word.encode()) + id_bytes + 48 + 2 * len(hits)
+        rows.sort()
+        if (len(self.view.segments) >= MAX_SEGMENTS
+                or sum(s.size for s in self.view.segments) + estimate > ACTIVE_LIMIT
+                or not self.reserve(estimate)):
+            self.capacity()
+        pending = Index.Pending(changes, docs, rows, estimate, upper + 1,
+                                upper + len(validated), None, threading.Event())
+        self.queue.append(pending)
+        return pending
 
     def mutate(self, operations):
         validated = list(batch(operations))
-        with self.writer:
+        with self.state:
+            self.healthy()
+            pending = self.stage(validated)
+            if self.flushing:
+                self.state.notify_all()
+                while not pending.done.is_set():
+                    self.healthy()
+                    self.state.wait()
+                return self.result(pending)
+            self.flushing = True
+        try:
+            return self.flush(pending)
+        except IndexErrorResponse as exc:
+            with self.state:
+                if pending.error is None:
+                    pending.error = exc
+                pending.done.set()
+            raise
+        except Exception as exc:
+            with self.state:
+                if pending.error is None:
+                    pending.error = IndexErrorResponse(
+                        'storage_error', f'write segment or manifest publication: {exc}')
+                pending.done.set()
+            raise
+
+    def flush(self, first):
+        batch = [first]
+        while True:
+            with self.state:
+                entry = self.queue.pop(0)
+                batch.append(entry)
+                if self.barriers:
+                    self.state.notify_all()
+                    while self.queue:
+                        self.state.wait()
+                self.healthy()
+                waves = list(batch)
+                batch = []
+            for pending in waves:
+                pending.segment = self.build(0, pending.last, pending.docs, pending.rows,
+                                             pending.estimate, True)
+            try:
+                self.own(waves, 'write')
+            except Exception:
+                return self.result(first)
+
+    def own(self, batch, kind):
+        """Publish one wave; all segments in it share one durable manifest publication."""
+        first, last = batch[0], batch[-1]
+        try:
             with self.state:
                 self.healthy()
-                upper = self.view.upper
-                if (len(self.view.docs.keys() | {doc for doc, _ in validated}) > MAX_DOCS
-                        or upper + len(validated) > MAX_REV):
-                    self.capacity()
-            changes = {doc: (upper + index, words)
-                       for index, (doc, words) in enumerate(validated, 1)}
-            docs, rows = {}, []
-            estimate = 128
-            for doc, (rev, words) in changes.items():
-                docs[doc] = rev, words is None
-                id_bytes = len(doc.encode())
-                estimate += id_bytes + 16
-                positions = {}
-                for pos, word in enumerate(words or ()):
-                    positions.setdefault(word, []).append(pos)
-                for word, hits in positions.items():
-                    rows.append((word, doc, rev, hits))
-                    estimate += len(word.encode()) + id_bytes + 48 + 2 * len(hits)
-            rows.sort()
+                current = self.view
+                view = View(current.generation + 1, last.last, current.compactions,
+                            (*current.segments, *(pending.segment for pending in batch)),
+                            current.docs | {doc: value for pending in batch
+                                            for doc, value in pending.docs.items()})
+                self.write_manifest(view, kind)
+                self.view = view
+                for pending in batch:
+                    self.reserved -= pending.estimate
+            return view
+        except Exception as exc:
             with self.state:
-                if (len(self.view.segments) >= MAX_SEGMENTS
-                        or sum(s.size for s in self.view.segments) + estimate > ACTIVE_LIMIT
-                        or not self.reserve(estimate)):
-                    self.capacity()
-            segment = None
-            try:
-                end = upper + len(validated)
-                segment = self.build(0, end, docs, rows, estimate)
-                with self.state:
-                    self.healthy()
-                    current = self.view
-                    view = View(current.generation + 1, end, current.compactions,
-                                (*current.segments, segment), current.docs | docs)
-                    self.write_manifest(view, 'write')
-                    self.view = view
-                    segment = None
-                    self.reserved -= estimate
-                    self.wake = True
-                    self.state.notify_all()
-                return {'first_revision': upper + 1, 'last_revision': end}
-            except Exception as exc:
-                if segment:
-                    segment.close()
-                raise self.fail('write segment or manifest publication', exc) from exc
+                if isinstance(exc, IndexErrorResponse):
+                    error = exc
+                else:
+                    error = IndexErrorResponse('storage_error',
+                                               f'write segment or manifest publication: {exc}')
+                for pending in batch:
+                    if pending.error is None:
+                        pending.error = error
+            raise
+        finally:
+            with self.state:
+                for pending in batch:
+                    pending.done.set()
+                self.flushing = False
+                self.wake = True
+                self.state.notify_all()
+
+    @staticmethod
+    def result(pending):
+        if pending.error is not None:
+            raise pending.error
+        return {'first_revision': pending.first, 'last_revision': pending.last}
 
     @contextlib.contextmanager
     def snapshot(self):
