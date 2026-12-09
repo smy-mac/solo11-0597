@@ -11,7 +11,8 @@ import threading
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .segment import (BUDGET, MAX_REV, NAME, Corrupt, Segment, require, write_segment)
@@ -22,6 +23,11 @@ MAX_DOCS = 4096
 MANIFEST_LIMIT = 32768
 CAPACITY = BUDGET - 2 * MANIFEST_LIMIT
 ACTIVE_LIMIT = CAPACITY // 2
+# Parked wait-batches are application-layer queue entries, like the 16 queued
+# connections accepted by the TCP front end.
+MAX_WAITING = 16
+WAIT_MS_MAX = 600_000
+WAIT_PUMP_INTERVAL = 0.2
 TEMP_NAME = re.compile(r'\.tmp-(?:seg-[0-9a-f]{32}\.pri|manifest)')
 
 
@@ -33,6 +39,21 @@ class IndexErrorResponse(Exception):
 
 def invalid(message):
     return IndexErrorResponse('invalid_request', message)
+
+
+def parse_wait_ms(value):
+    """Validate the optional mutate wait budget. Returns milliseconds or None."""
+    if value is None:
+        return None
+    if type(value) is not int or isinstance(value, bool):
+        raise invalid('wait_ms must be a non-negative integer number of milliseconds')
+    if value < 0 or value > WAIT_MS_MAX:
+        raise invalid(f'wait_ms must be between 0 and {WAIT_MS_MAX} milliseconds')
+    return value
+
+
+class _SlotFull(Exception):
+    """Internal signal: the active segment count is at the hard cap."""
 
 
 def tokens(text):
@@ -113,10 +134,23 @@ class View:
     docs: dict
 
 
+@dataclass
+class WaitTicket:
+    seq: int
+    validated: list
+    deadline: float
+    reply: object = None
+    state: str = 'waiting'
+    result: dict = None
+    exc: Exception = None
+    event: threading.Event = field(default_factory=threading.Event)
+
+
 class Index:
-    def __init__(self, directory, barriers=None):
+    def __init__(self, directory, barriers=None, max_waiting=MAX_WAITING):
         self.directory = Path(directory).resolve()
         self.barriers = Path(barriers) if barriers else None
+        self.max_waiting = max_waiting
         self.state = threading.Condition()
         self.writer = threading.Lock()
         self.pins, self.retired = {}, set()
@@ -125,6 +159,9 @@ class Index:
         self.closing = False
         self.wake = True
         self.requested = self.completed = 0
+        self.waiters = deque()
+        self.wait_seq = 0
+        self.wait_committed = self.wait_timeouts = 0
         self.view = None
         self.owner = self.dirfd = None
         try:
@@ -151,6 +188,8 @@ class Index:
             self.view = self.recover()
             self.worker = threading.Thread(target=self.background, name='compaction', daemon=True)
             self.worker.start()
+            self.pump = threading.Thread(target=self.wait_pump, name='wait-pump', daemon=True)
+            self.pump.start()
         except IndexErrorResponse:
             self.release_files()
             raise
@@ -260,8 +299,130 @@ class Index:
         os.fsync(self.dirfd)
         return Segment(path, level, upper)
 
-    def mutate(self, operations):
+    def mutate(self, operations, wait_ms=None):
+        """Commit one validated ordered batch.
+
+        Without ``wait_ms`` the historical behavior is preserved: a full segment
+        cap or disk budget raises ``capacity`` immediately.  With a millisecond
+        budget the batch is parked server-side and committed by the wait pump as
+        soon as a compaction frees an active segment slot; the call blocks until
+        the batch is committed or the budget expires (``timeout``).
+        """
         validated = list(batch(operations))
+        budget = parse_wait_ms(wait_ms)
+        if budget is None:
+            return self._commit_batch(validated)
+        ticket = self._enqueue_wait(validated, budget)
+        ticket.event.wait()
+        if ticket.exc is not None:
+            raise ticket.exc
+        return ticket.result
+
+    def submit_wait(self, operations, wait_ms, reply=None):
+        """Validate and park a wait-batch. Returns the pending ticket immediately;
+        the server delivers the terminal response through ``reply`` from the pump."""
+        validated = list(batch(operations))
+        budget = parse_wait_ms(wait_ms)
+        if budget is None:
+            raise invalid('wait_ms must be a non-negative integer')
+        return self._enqueue_wait(validated, budget, reply=reply)
+
+    def _enqueue_wait(self, validated, budget_ms, reply=None):
+        ticket = WaitTicket(seq=0, validated=validated,
+                            deadline=time.monotonic() + budget_ms / 1000.0, reply=reply)
+        with self.state:
+            self.healthy()
+            if len(self.waiters) >= self.max_waiting:
+                raise IndexErrorResponse('busy', 'waiting write queue full')
+            self.wait_seq += 1
+            ticket.seq = self.wait_seq
+            self.waiters.append(ticket)
+            self.state.notify_all()
+        return ticket
+
+    def _complete_ticket(self, ticket, result=None, exc=None):
+        with self.state:
+            if ticket.state != 'waiting':
+                return
+            if exc is None:
+                ticket.state, ticket.result = 'done', result
+                self.wait_committed += 1
+            else:
+                ticket.state = 'timeout' if getattr(exc, 'code', None) == 'timeout' else 'failed'
+                ticket.exc = exc
+                if ticket.state == 'timeout':
+                    self.wait_timeouts += 1
+            try:
+                self.waiters.remove(ticket)
+            except ValueError:
+                pass
+            ticket.event.set()
+            self.state.notify_all()
+        if ticket.reply is not None:
+            try:
+                ticket.reply(ticket)
+            except Exception:
+                pass
+
+    def wait_pump(self):
+        """Single committer for parked wait-batches.
+
+        Budget time is measured from after request validation (the ticket deadline).
+        The wait only covers the active-segment-count gate; once a batch passes the
+        gate its commit follows the ordinary success/storage/disconnect semantics.
+        """
+        while True:
+            try:
+                with self.state:
+                    if self.closing:
+                        return
+                    now = time.monotonic()
+                    expired = [ticket for ticket in self.waiters
+                               if ticket.state == 'waiting' and ticket.deadline <= now]
+                for ticket in expired:
+                    self._complete_ticket(
+                        ticket, exc=IndexErrorResponse(
+                            'timeout', 'wait_ms budget exhausted while waiting for a segment slot'))
+                with self.state:
+                    if self.closing:
+                        return
+                    if not self.waiters:
+                        self.state.wait(timeout=WAIT_PUMP_INTERVAL)
+                        continue
+                    ticket = self.waiters[0]
+                    if ticket.state != 'waiting':
+                        self.waiters.popleft()
+                        continue
+                try:
+                    result = self._commit_batch(ticket.validated, waitable=True)
+                except _SlotFull:
+                    with self.state:
+                        if self.closing:
+                            return
+                        remaining = ticket.deadline - time.monotonic()
+                        if remaining > 0:
+                            self.state.wait(timeout=min(WAIT_PUMP_INTERVAL, remaining))
+                    continue
+                except IndexErrorResponse as exc:
+                    self._complete_ticket(ticket, exc=exc)
+                except Exception as exc:
+                    self._complete_ticket(
+                        ticket, exc=IndexErrorResponse(
+                            'storage_error', f'wait commit: {type(exc).__name__}: {exc}'))
+                else:
+                    self._complete_ticket(ticket, result=result)
+            except Exception as exc:  # never let the pump die and strand waiters
+                try:
+                    self.fail('wait pump', exc)
+                except Exception:
+                    pass
+                with self.state:
+                    for ticket in list(self.waiters):
+                        self._complete_ticket(
+                            ticket, exc=IndexErrorResponse('unavailable', f'wait pump failure: {exc}'))
+                time.sleep(0.05)
+
+    def _commit_batch(self, validated, waitable=False):
         with self.writer:
             with self.state:
                 self.healthy()
@@ -285,8 +446,12 @@ class Index:
                     estimate += len(word.encode()) + id_bytes + 48 + 2 * len(hits)
             rows.sort()
             with self.state:
-                if (len(self.view.segments) >= MAX_SEGMENTS
-                        or sum(s.size for s in self.view.segments) + estimate > ACTIVE_LIMIT
+                if len(self.view.segments) >= MAX_SEGMENTS:
+                    # Waiting is scoped to the segment-count gate only.
+                    if waitable:
+                        raise _SlotFull()
+                    self.capacity()
+                if (sum(s.size for s in self.view.segments) + estimate > ACTIVE_LIMIT
                         or not self.reserve(estimate)):
                     self.capacity()
             segment = None
@@ -433,6 +598,7 @@ class Index:
                         self.retired.update(inputs)
                         output = None
                         self.reap()
+                        self.state.notify_all()
                     else:
                         output.path.unlink()
                         output.close()
@@ -465,7 +631,11 @@ class Index:
             return {'generation': view.generation, 'upper': view.upper,
                     'compactions': view.compactions,
                     'levels': [{'segments': len(layer), 'bytes': sum(layer)} for layer in layers],
-                    'retired_bytes': sum(s.size for s in self.retired), 'capacity_rejections': self.rejections}
+                    'retired_bytes': sum(s.size for s in self.retired), 'capacity_rejections': self.rejections,
+                    'waiting_writers': len(self.waiters),
+                    'waiting_limit': self.max_waiting,
+                    'waiting_committed': self.wait_committed,
+                    'waiting_timeouts': self.wait_timeouts}
 
     def release_files(self):
         if self.view:
@@ -481,4 +651,5 @@ class Index:
             self.closing = True
             self.state.notify_all()
         self.worker.join()
+        self.pump.join(timeout=2)
         self.release_files()

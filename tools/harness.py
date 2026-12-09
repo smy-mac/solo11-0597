@@ -194,8 +194,11 @@ def delete(doc):
     return {'op': 'delete', 'id': doc}
 
 
-def mutate(*operations):
-    return {'op': 'mutate', 'operations': list(operations)}
+def mutate(*operations, wait_ms=None):
+    message = {'op': 'mutate', 'operations': list(operations)}
+    if wait_ms is not None:
+        message['wait_ms'] = wait_ms
+    return message
 
 
 def query(*terms, mode='phrase', limit=64):

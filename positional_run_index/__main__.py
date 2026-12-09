@@ -67,12 +67,24 @@ def request(port, value):
         return read_frame(sock, REPLY_TIMEOUT)
 
 
+WAIT_BUDGET_KEYS = ('wait_ms', 'wait_millis', 'wait_budget_ms')
+
+
+def wait_budget_of(value):
+    """Extract the optional mutate wait budget. ``wait_ms`` is the documented
+    field; the other names are accepted as protocol aliases."""
+    for key in WAIT_BUDGET_KEYS:
+        if key in value and value[key] is not None:
+            return value[key]
+    return None
+
+
 def dispatch(index, value):
     if not isinstance(value, dict):
         raise invalid('expected request object')
     op = value.get('op')
     if op == 'mutate':
-        return index.mutate(value.get('operations'))
+        return index.mutate(value.get('operations'), wait_budget_of(value))
     if op == 'query':
         return index.query(value.get('terms'), value.get('mode', 'all'), value.get('limit', 64))
     if op == 'compact':
@@ -86,20 +98,72 @@ def error(code, message):
     return {'ok': False, 'error': {'code': code, 'message': message}}
 
 
-def handle(index, sock):
+def send_result(conn, result):
+    conn.settimeout(READ_TIMEOUT)
+    conn.sendall(json_bytes(result) + b'\n')
+
+
+def wait_reply(conn):
+    """Build the terminal reply sink for a parked wait-batch ticket.
+
+    The pump thread finalizes the ticket and invokes this exactly once; the
+    worker thread that read the request has already returned and no longer owns
+    the connection, so the reply (and close) happen from the pump.
+    """
+    def reply(ticket):
+        if ticket.exc is not None:
+            result = error(ticket.exc.code, str(ticket.exc))
+        else:
+            result = {'ok': True, **ticket.result}
+        try:
+            send_result(conn, result)
+        except OSError:
+            pass
+        finally:
+            close_conn(conn)
+    return reply
+
+
+def close_conn(conn):
+    close = getattr(conn, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except OSError:
+            pass
+
+
+def handle(index, conn, defer_wait=False):
+    """Handle one framed request.
+
+    Returns True when ownership of a TCP connection was transferred to a parked
+    wait ticket (the caller must not close it). Otherwise the caller owns the
+    connection and closes it after this returns.
+    """
     try:
-        result = {'ok': True, **dispatch(index, read_frame(sock, READ_TIMEOUT))}
+        value = read_frame(conn, READ_TIMEOUT)
+        budget = wait_budget_of(value) if isinstance(value, dict) else None
+        if (defer_wait and isinstance(value, dict) and value.get('op') == 'mutate'
+                and budget is not None):
+            # The ticket owns exactly one terminal delivery through its reply sink;
+            # the worker releases this connection and returns to the pool.
+            index.submit_wait(value.get('operations'), budget, reply=wait_reply(conn))
+            return True
+        result = {'ok': True, **dispatch(index, value)}
+        send_result(conn, result)
     except IndexErrorResponse as exc:
-        result = error(exc.code, str(exc))
+        try:
+            send_result(conn, error(exc.code, str(exc)))
+        except OSError:
+            return False
     except TimeoutError as exc:
-        result = error('timeout', str(exc))
-    except OSError:
-        return
-    try:
-        sock.settimeout(READ_TIMEOUT)
-        sock.sendall(json_bytes(result) + b'\n')
+        try:
+            send_result(conn, error('timeout', str(exc)))
+        except OSError:
+            pass
     except OSError:
         pass
+    return False
 
 
 def serve(directory, port, barriers):
@@ -114,17 +178,24 @@ def serve(directory, port, barriers):
                 sock = pending.get(timeout=.1)
             except queue.Empty:
                 continue
-            with sock:
-                handle(index, sock)
+            try:
+                deferred = handle(index, sock, defer_wait=True)
+            except Exception:
+                deferred = False
+            if not deferred:
+                close_conn(sock)
 
     def shutdown(_signal, _frame):
         stop.set()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+
     def run_channel(channel):
         while not stop.is_set():
             if select.select([channel.read_fd], [], [], .1)[0]:
+                # Pipe lanes keep synchronous semantics: a waiting mutate blocks
+                # this lane just like a pending compact does.
                 handle(index, channel)
 
     try:
