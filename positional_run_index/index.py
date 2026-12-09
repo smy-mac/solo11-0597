@@ -14,7 +14,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .segment import (BUDGET, MAX_REV, NAME, Corrupt, Segment, require, write_segment)
+from .segment import BUDGET, MAX_REV, NAME, Corrupt, open_segment, require
+from .v2 import write_segment
 
 FAN_IN = 4
 MAX_SEGMENTS = 64
@@ -184,7 +185,7 @@ class Index:
             for name, level in rows:
                 require(isinstance(name, str) and NAME.fullmatch(name) and name not in names
                         and type(level) is int and 0 <= level <= 2, 'invalid segment reference')
-                segments.append(Segment(self.directory / name, level, upper))
+                segments.append(open_segment(self.directory / name, level, upper))
                 names.add(name)
             docs = latest(segments)
             require(len(docs) <= MAX_DOCS and max((r for r, _ in docs.values()), default=0) == upper
@@ -258,7 +259,7 @@ class Index:
         require(temp.stat().st_size <= allowance, 'candidate exceeded reservation')
         os.replace(temp, path)
         os.fsync(self.dirfd)
-        return Segment(path, level, upper)
+        return open_segment(path, level, upper)
 
     def mutate(self, operations):
         validated = list(batch(operations))

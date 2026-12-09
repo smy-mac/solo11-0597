@@ -1,15 +1,23 @@
-"""Version 1 immutable segments. All fixed-width integers are big endian."""
+"""On-disk segment formats. All fixed-width integers are big endian.
+
+Version 2 segments (``PRIDX\\0\\x02\\0``) identify documents by their implicit
+document number: the document table is sorted by ID and its row index is the
+docno, so postings encode a varint docno delta instead of repeating the full
+document ID string and revision on every posting record. Version 1 segments
+(``PRIDX\\0\\x01\\0``) remain fully readable so directories written by older
+releases open without rewriting their active segments.
+"""
 import hashlib
 import os
 import re
 import stat
 import struct
-from pathlib import Path
 
 BUDGET = 192 << 20
 SEGMENT_LIMIT = BUDGET // 2
 HEADER = struct.Struct('>8sQQQQ32s')
-MAGIC = b'PRIDX\x00\x01\x00'
+MAGIC_V1 = b'PRIDX\x00\x01\x00'
+MAGIC_V2 = b'PRIDX\x00\x02\x00'
 OFFSET = struct.Struct('>Q')
 ENTRY = struct.Struct('>QQI')
 NAME = re.compile(r'seg-[0-9a-f]{32}\.pri')
@@ -76,56 +84,12 @@ class Range:
         require(self.pos == self.end, 'trailing record bytes')
 
 
-def write_segment(path, docs, rows):
-    """Rows stream in (term, id) order. Buffer only the encoded dictionary."""
-    dictionary, offsets = bytearray(), bytearray()
-    with path.open('xb+') as out:
-        out.write(bytes(HEADER.size))
-        out.write(uvar(len(docs)))
-        for doc, (rev, deleted) in sorted(docs.items()):
-            out.write(string(doc) + uvar(rev) + bytes([deleted]))
-        posting_start = out.tell()
-        term, start, count = None, posting_start, 0
+class SegmentBase:
+    """Shared header handling, on-disk dictionary binary search and lifecycle."""
 
-        def finish_term():
-            offsets.extend(OFFSET.pack(len(dictionary)))
-            dictionary.extend(ENTRY.pack(start, out.tell() - start, count))
-            dictionary.extend(string(term))
+    MAGIC = None
 
-        for next_term, doc, rev, positions in rows:
-            if next_term != term:
-                if count:
-                    finish_term()
-                term, start, count = next_term, out.tell(), 0
-            encoded = string(doc) + uvar(rev) + uvar(len(positions))
-            previous = -1
-            for pos in positions:
-                encoded.extend(uvar(pos - previous))
-                previous = pos
-            out.write(encoded)
-            count += 1
-        if count:
-            finish_term()
-        dict_start = out.tell()
-        out.write(dictionary)
-        offsets_start = out.tell()
-        out.write(offsets)
-        end = out.tell()
-        require(end <= SEGMENT_LIMIT, 'segment exceeds format limit')
-        fields = (MAGIC, posting_start, dict_start, offsets_start, len(offsets) // OFFSET.size)
-        prefix = HEADER.pack(*fields, bytes(32))[:-32]
-        checksum = hashlib.sha256(prefix)
-        out.seek(HEADER.size)
-        while data := out.read(65536):
-            checksum.update(data)
-        out.seek(0)
-        out.write(HEADER.pack(*fields, checksum.digest()))
-        out.flush()
-        os.fsync(out.fileno())
-
-
-class Segment:
-    def __init__(self, path: Path, level, upper):
+    def __init__(self, path, level, upper):
         self.path, self.level = path, level
         self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
@@ -135,22 +99,15 @@ class Segment:
             require(HEADER.size < self.size <= SEGMENT_LIMIT, 'invalid segment size')
             raw = os.pread(self.fd, HEADER.size, 0)
             magic, self.post, self.dictionary, self.offsets, self.terms, digest = HEADER.unpack(raw)
-            require(magic == MAGIC, 'unsupported segment version')
+            require(magic == self.MAGIC, 'unsupported segment version')
             require(HEADER.size < self.post <= self.dictionary <= self.offsets <= self.size
                     and self.offsets + self.terms * OFFSET.size == self.size, 'invalid segment bounds')
             checksum = hashlib.sha256(raw[:-32])
             for start in range(HEADER.size, self.size, 65536):
                 checksum.update(os.pread(self.fd, min(65536, self.size - start), start))
             require(checksum.digest() == digest, 'segment checksum mismatch')
-            table = Range(self.fd, HEADER.size, self.post)
             self.docs = {}
-            previous = ''
-            for _ in range(table.number(4096)):
-                doc, rev, flag = table.text(128), table.number(upper), table.number(1)
-                require(doc > previous and rev > 0, 'invalid document order or revision')
-                self.docs[doc] = (rev, bool(flag))
-                previous = doc
-            table.done()
+            self._read_doc_table(upper)
             self.validate()
         except BaseException:
             self.close()
@@ -176,35 +133,6 @@ class Segment:
                 'invalid posting range or count')
         return term, position, length, count
 
-    def postings(self, entry):
-        _, start, length, count = entry
-        reader = Range(self.fd, start, start + length)
-        for _ in range(count):
-            doc, rev, size = reader.text(128), reader.number(MAX_REV), reader.number(256)
-            positions, pos = [], -1
-            require(size > 0, 'empty posting')
-            for _ in range(size):
-                delta = reader.number(256)
-                pos += delta
-                require(delta > 0 and pos < 256, 'invalid position')
-                positions.append(pos)
-            yield doc, rev, positions
-        reader.done()
-
-    def validate(self):
-        require(self.offset(0) == self.dictionary, 'invalid dictionary start')
-        previous_term, next_pos = '', self.post
-        for index in range(self.terms):
-            entry = self.entry(index)
-            term, position, length, _ = entry
-            require(term > previous_term and position == next_pos, 'unsorted term or posting gap')
-            previous_term, next_pos = term, position + length
-            previous_doc = ''
-            for doc, rev, _ in self.postings(entry):
-                require(doc > previous_doc and self.docs.get(doc) == (rev, False), 'invalid posting owner')
-                previous_doc = doc
-        require(next_pos == self.dictionary, 'unclaimed posting bytes')
-
     def lookup(self, term):
         low, high = 0, self.terms
         while low < high:
@@ -218,8 +146,34 @@ class Segment:
             else:
                 high = middle
 
+    # Implemented by each format.
+    def _read_doc_table(self, upper):
+        raise NotImplementedError
+
+    def postings(self, entry):
+        raise NotImplementedError
+
+    def validate(self):
+        raise NotImplementedError
+
     def rows(self):
         for index in range(self.terms):
             entry = self.entry(index)
             for doc, rev, positions in self.postings(entry):
                 yield entry[0], doc, rev, positions
+
+
+def open_segment(path, level, upper):
+    """Dispatch on the format magic without trusting the file name."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        magic = os.pread(fd, len(MAGIC_V2), 0)
+    finally:
+        os.close(fd)
+    if magic == MAGIC_V2:
+        from .v2 import SegmentV2
+        return SegmentV2(path, level, upper)
+    if magic == MAGIC_V1:
+        from .v1 import SegmentV1
+        return SegmentV1(path, level, upper)
+    raise Corrupt('unsupported segment version')

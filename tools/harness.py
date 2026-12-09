@@ -14,13 +14,37 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable or shutil.which('python3') or os.readlink('/proc/self/exe'), '-B']
 CLI = [*PYTHON, '-m', 'positional_run_index']
+FROZEN_COMMIT = '56fe134d0a5cc4a7efce96ee47ad53c56d0d171c'
+
+
+def materialize_frozen(destination):
+    """Extract the frozen baseline tree (pre-v2) into an empty directory."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    if not any(destination.iterdir()):
+        archive = subprocess.run(['git', 'archive', FROZEN_COMMIT], cwd=ROOT, check=True,
+                                 stdout=subprocess.PIPE).stdout
+        subprocess.run(['tar', '-x', '-C', str(destination)], input=archive, check=True)
+    return destination
 
 
 def spawn(command, **kwargs):
     if log := os.environ.get('PRI_COMMAND_LOG'):
         with open(log, 'a') as out:
             print(json.dumps(command), file=out)
-    return subprocess.Popen(command, cwd=ROOT, **kwargs)
+    rlimits = kwargs.pop('rlimits', None)
+    if rlimits:
+        previous = kwargs.get('preexec_fn')
+
+        def apply_limits():
+            import resource as res_module
+            for res_id, limit in rlimits.items():
+                res_module.setrlimit(res_id, (limit, limit))
+            if previous:
+                previous()
+
+        kwargs['preexec_fn'] = apply_limits
+    return subprocess.Popen(command, cwd=kwargs.pop('cwd', ROOT), **kwargs)
 
 
 def reap(proc, seconds):
@@ -36,9 +60,11 @@ def reap(proc, seconds):
 
 
 class Service:
-    def __init__(self, directory, barriers=None):
+    def __init__(self, directory, barriers=None, code_root=None, rlimits=None):
         self.directory = directory
         self.barriers = barriers
+        self.code_root = Path(code_root) if code_root else ROOT
+        self.rlimits = rlimits
         self.proc = None
         self.channels = []
         self.pipe_mode = os.environ.get('PRI_VERIFY_TRANSPORT') == 'pipes'
@@ -59,7 +85,8 @@ class Service:
             env['PRI_SERVER_PIPES'] = ';'.join(f'{a},{b}' for a, b in zip(server_fds[::2], server_fds[1::2]))
         try:
             self.proc = spawn([*CLI, '--dir', str(self.directory), 'serve', '--port', '0'],
-                              stdout=subprocess.PIPE, env=env, pass_fds=server_fds)
+                              stdout=subprocess.PIPE, env=env, pass_fds=server_fds,
+                              cwd=self.code_root, rlimits=self.rlimits)
         finally:
             for fd in server_fds:
                 os.close(fd)
